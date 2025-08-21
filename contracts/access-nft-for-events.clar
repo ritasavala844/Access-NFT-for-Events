@@ -1,0 +1,265 @@
+(define-non-fungible-token access-nft uint)
+
+(define-constant contract-owner tx-sender)
+(define-constant err-owner-only (err u100))
+(define-constant err-not-token-owner (err u101))
+(define-constant err-event-not-found (err u102))
+(define-constant err-event-not-active (err u103))
+(define-constant err-no-access (err u104))
+(define-constant err-event-expired (err u105))
+(define-constant err-already-registered (err u106))
+(define-constant err-event-full (err u107))
+(define-constant err-invalid-block-range (err u108))
+(define-constant err-invalid-max-attendees (err u109))
+(define-constant err-event-not-started (err u110))
+(define-constant err-cannot-reduce-capacity (err u111))
+
+(define-data-var last-token-id uint u0)
+(define-data-var last-event-id uint u0)
+
+(define-map token-uri uint (string-ascii 256))
+(define-map event-data uint {
+    name: (string-ascii 50),
+    description: (string-ascii 256),
+    creator: principal,
+    start-block: uint,
+    end-block: uint,
+    max-attendees: uint,
+    current-attendees: uint,
+    price: uint,
+    active: bool
+})
+(define-map event-attendees {event-id: uint, attendee: principal} bool)
+(define-map token-event uint uint)
+
+(define-read-only (get-owner (token-id uint))
+    (ok (nft-get-owner? access-nft token-id))
+)
+
+(define-read-only (get-last-token-id)
+    (ok (var-get last-token-id))
+)
+
+(define-read-only (get-last-event-id)
+    (ok (var-get last-event-id))
+)
+
+(define-read-only (get-token-uri (token-id uint))
+    (ok (map-get? token-uri token-id))
+)
+
+(define-read-only (get-event-info (event-id uint))
+    (ok (map-get? event-data event-id))
+)
+
+(define-read-only (get-token-event (token-id uint))
+    (ok (map-get? token-event token-id))
+)
+
+(define-read-only (is-event-attendee (event-id uint) (attendee principal))
+    (default-to false (map-get? event-attendees {event-id: event-id, attendee: attendee}))
+)
+
+(define-read-only (can-access-event (event-id uint) (user principal))
+    (ok (is-event-attendee event-id user))
+)
+
+(define-private (get-owned-tokens (owner principal))
+    (list)
+)
+
+(define-public (create-event 
+    (name (string-ascii 50))
+    (description (string-ascii 256))
+    (start-block uint)
+    (end-block uint)
+    (max-attendees uint)
+    (price uint)
+)
+    (let (
+        (event-id (+ (var-get last-event-id) u1))
+    )
+    (asserts! (> end-block start-block) err-invalid-block-range)
+    (asserts! (> max-attendees u0) err-invalid-max-attendees)
+    (var-set last-event-id event-id)
+    (map-set event-data event-id {
+        name: name,
+        description: description,
+        creator: tx-sender,
+        start-block: start-block,
+        end-block: end-block,
+        max-attendees: max-attendees,
+        current-attendees: u0,
+        price: price,
+        active: true
+    })
+    (ok event-id)
+    )
+)
+
+(define-public (mint-access-nft (event-id uint) (uri (string-ascii 256)))
+    (let (
+        (token-id (+ (var-get last-token-id) u1))
+        (event-info (unwrap! (map-get? event-data event-id) err-event-not-found))
+    )
+    (asserts! (get active event-info) err-event-not-active)
+    (asserts! (< (get current-attendees event-info) (get max-attendees event-info)) err-event-full)
+    (asserts! (not (is-event-attendee event-id tx-sender)) err-already-registered)
+    (try! (stx-transfer? (get price event-info) tx-sender (get creator event-info)))
+    (try! (nft-mint? access-nft token-id tx-sender))
+    (var-set last-token-id token-id)
+    (map-set token-uri token-id uri)
+    (map-set token-event token-id event-id)
+    (map-set event-attendees {event-id: event-id, attendee: tx-sender} true)
+    (map-set event-data event-id (merge event-info {
+        current-attendees: (+ (get current-attendees event-info) u1)
+    }))
+    (ok token-id)
+    )
+)
+
+(define-public (transfer (token-id uint) (sender principal) (recipient principal))
+    (begin
+        (asserts! (is-eq tx-sender sender) err-not-token-owner)
+        (nft-transfer? access-nft token-id sender recipient)
+    )
+)
+
+(define-public (check-in-event (event-id uint))
+    (let (
+        (event-info (unwrap! (map-get? event-data event-id) err-event-not-found))
+    )
+    (asserts! (get active event-info) err-event-not-active)
+    (asserts! (>= stacks-block-height (get start-block event-info)) err-event-not-started)
+    (asserts! (<= stacks-block-height (get end-block event-info)) err-event-expired)
+    (asserts! (is-event-attendee event-id tx-sender) err-no-access)
+    (ok true)
+    )
+)
+
+(define-public (deactivate-event (event-id uint))
+    (let (
+        (event-info (unwrap! (map-get? event-data event-id) err-event-not-found))
+    )
+    (asserts! (is-eq tx-sender (get creator event-info)) err-owner-only)
+    (map-set event-data event-id (merge event-info {active: false}))
+    (ok true)
+    )
+)
+
+(define-public (update-event-details 
+    (event-id uint)
+    (name (string-ascii 50))
+    (description (string-ascii 256))
+    (start-block uint)
+    (end-block uint)
+    (max-attendees uint)
+    (price uint)
+)
+    (let (
+        (event-info (unwrap! (map-get? event-data event-id) err-event-not-found))
+    )
+    (asserts! (is-eq tx-sender (get creator event-info)) err-owner-only)
+    (asserts! (> end-block start-block) err-invalid-block-range)
+    (asserts! (>= max-attendees (get current-attendees event-info)) err-cannot-reduce-capacity)
+    (map-set event-data event-id (merge event-info {
+        name: name,
+        description: description,
+        start-block: start-block,
+        end-block: end-block,
+        max-attendees: max-attendees,
+        price: price
+    }))
+    (ok true)
+    )
+)
+
+(define-public (burn (token-id uint))
+    (let (
+        (owner (unwrap! (nft-get-owner? access-nft token-id) err-not-token-owner))
+    )
+    (asserts! (is-eq tx-sender owner) err-not-token-owner)
+    (nft-burn? access-nft token-id owner)
+    )
+)
+
+(define-public (set-token-uri (token-id uint) (uri (string-ascii 256)))
+    (let (
+        (owner (unwrap! (nft-get-owner? access-nft token-id) err-not-token-owner))
+    )
+    (asserts! (is-eq tx-sender owner) err-not-token-owner)
+    (map-set token-uri token-id uri)
+    (ok true)
+    )
+)
+
+(define-read-only (get-events-by-creator (creator principal))
+    (fold check-creator-events (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 u11 u12 u13 u14 u15 u16 u17 u18 u19 u20) (list))
+)
+
+(define-private (check-creator-events (event-id uint) (acc (list 20 uint)))
+    (if (and (> event-id u0) (<= event-id (var-get last-event-id)))
+        (match (map-get? event-data event-id)
+            event-info (if (is-eq (get creator event-info) tx-sender)
+                (unwrap-panic (as-max-len? (append acc event-id) u20))
+                acc)
+            acc
+        )
+        acc
+    )
+)
+
+(define-read-only (get-active-events)
+    (fold check-active-events (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 u11 u12 u13 u14 u15 u16 u17 u18 u19 u20) (list))
+)
+
+(define-private (check-active-events (event-id uint) (acc (list 20 uint)))
+    (if (and (> event-id u0) (<= event-id (var-get last-event-id)))
+        (match (map-get? event-data event-id)
+            event-info (if (get active event-info)
+                (unwrap-panic (as-max-len? (append acc event-id) u20))
+                acc)
+            acc
+        )
+        acc
+    )
+)
+
+(define-public (get-user-tokens (user principal))
+    (ok (get-owned-tokens user))
+)
+
+(define-read-only (get-event-attendee-count (event-id uint))
+    (match (map-get? event-data event-id)
+        event-info (ok (get current-attendees event-info))
+        err-event-not-found
+    )
+)
+
+(define-read-only (is-event-creator (event-id uint) (user principal))
+    (match (map-get? event-data event-id)
+        event-info (ok (is-eq (get creator event-info) user))
+        err-event-not-found
+    )
+)
+
+(define-read-only (get-event-capacity (event-id uint))
+    (match (map-get? event-data event-id)
+        event-info (ok (get max-attendees event-info))
+        err-event-not-found
+    )
+)
+
+(define-read-only (is-event-active (event-id uint))
+    (match (map-get? event-data event-id)
+        event-info (ok (get active event-info))
+        err-event-not-found
+    )
+)
+
+(define-read-only (get-event-price (event-id uint))
+    (match (map-get? event-data event-id)
+        event-info (ok (get price event-info))
+        err-event-not-found
+    )
+)
