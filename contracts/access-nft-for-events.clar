@@ -13,6 +13,10 @@
 (define-constant err-invalid-max-attendees (err u109))
 (define-constant err-event-not-started (err u110))
 (define-constant err-cannot-reduce-capacity (err u111))
+(define-constant err-refund-not-allowed (err u112))
+(define-constant err-refund-deadline-passed (err u113))
+(define-constant err-already-refunded (err u114))
+(define-constant err-event-already-started (err u115))
 
 (define-data-var last-token-id uint u0)
 (define-data-var last-event-id uint u0)
@@ -27,10 +31,13 @@
     max-attendees: uint,
     current-attendees: uint,
     price: uint,
-    active: bool
+    active: bool,
+    refund-enabled: bool,
+    refund-deadline: uint
 })
 (define-map event-attendees {event-id: uint, attendee: principal} bool)
 (define-map token-event uint uint)
+(define-map refunded-tokens uint bool)
 
 (define-read-only (get-owner (token-id uint))
     (ok (nft-get-owner? access-nft token-id))
@@ -75,12 +82,15 @@
     (end-block uint)
     (max-attendees uint)
     (price uint)
+    (refund-enabled bool)
+    (refund-deadline uint)
 )
     (let (
         (event-id (+ (var-get last-event-id) u1))
     )
     (asserts! (> end-block start-block) err-invalid-block-range)
     (asserts! (> max-attendees u0) err-invalid-max-attendees)
+    (asserts! (or (not refund-enabled) (< refund-deadline start-block)) err-invalid-block-range)
     (var-set last-event-id event-id)
     (map-set event-data event-id {
         name: name,
@@ -91,7 +101,9 @@
         max-attendees: max-attendees,
         current-attendees: u0,
         price: price,
-        active: true
+        active: true,
+        refund-enabled: refund-enabled,
+        refund-deadline: refund-deadline
     })
     (ok event-id)
     )
@@ -155,6 +167,8 @@
     (end-block uint)
     (max-attendees uint)
     (price uint)
+    (refund-enabled bool)
+    (refund-deadline uint)
 )
     (let (
         (event-info (unwrap! (map-get? event-data event-id) err-event-not-found))
@@ -162,13 +176,16 @@
     (asserts! (is-eq tx-sender (get creator event-info)) err-owner-only)
     (asserts! (> end-block start-block) err-invalid-block-range)
     (asserts! (>= max-attendees (get current-attendees event-info)) err-cannot-reduce-capacity)
+    (asserts! (or (not refund-enabled) (< refund-deadline start-block)) err-invalid-block-range)
     (map-set event-data event-id (merge event-info {
         name: name,
         description: description,
         start-block: start-block,
         end-block: end-block,
         max-attendees: max-attendees,
-        price: price
+        price: price,
+        refund-enabled: refund-enabled,
+        refund-deadline: refund-deadline
     }))
     (ok true)
     )
@@ -262,4 +279,84 @@
         event-info (ok (get price event-info))
         err-event-not-found
     )
+)
+
+(define-read-only (is-refund-eligible (token-id uint))
+    (let (
+        (event-id (unwrap! (map-get? token-event token-id) (err false)))
+        (event-info (unwrap! (map-get? event-data event-id) (err false)))
+        (is-refunded (default-to false (map-get? refunded-tokens token-id)))
+    )
+    (ok (and 
+        (not is-refunded)
+        (get refund-enabled event-info)
+        (<= stacks-block-height (get refund-deadline event-info))
+        (> (get start-block event-info) stacks-block-height)
+    ))
+    )
+)
+
+(define-read-only (get-refund-info (event-id uint))
+    (match (map-get? event-data event-id)
+        event-info (ok {
+            refund-enabled: (get refund-enabled event-info),
+            refund-deadline: (get refund-deadline event-info)
+        })
+        err-event-not-found
+    )
+)
+
+(define-public (request-refund (token-id uint))
+    (let (
+        (token-owner (unwrap! (nft-get-owner? access-nft token-id) err-not-token-owner))
+        (event-id (unwrap! (map-get? token-event token-id) err-event-not-found))
+        (event-info (unwrap! (map-get? event-data event-id) err-event-not-found))
+        (is-refunded (default-to false (map-get? refunded-tokens token-id)))
+    )
+    (asserts! (is-eq tx-sender token-owner) err-not-token-owner)
+    (asserts! (not is-refunded) err-already-refunded)
+    (asserts! (get refund-enabled event-info) err-refund-not-allowed)
+    (asserts! (<= stacks-block-height (get refund-deadline event-info)) err-refund-deadline-passed)
+    (asserts! (> (get start-block event-info) stacks-block-height) err-event-already-started)
+    (try! (stx-transfer? (get price event-info) (get creator event-info) tx-sender))
+    (try! (nft-burn? access-nft token-id tx-sender))
+    (map-set refunded-tokens token-id true)
+    (map-delete event-attendees {event-id: event-id, attendee: tx-sender})
+    (map-set event-data event-id (merge event-info {
+        current-attendees: (- (get current-attendees event-info) u1)
+    }))
+    (ok true)
+    )
+)
+
+(define-public (cancel-event-with-refunds (event-id uint))
+    (let (
+        (event-info (unwrap! (map-get? event-data event-id) err-event-not-found))
+    )
+    (asserts! (is-eq tx-sender (get creator event-info)) err-owner-only)
+    (asserts! (> (get start-block event-info) stacks-block-height) err-event-already-started)
+    (map-set event-data event-id (merge event-info {active: false}))
+    (ok true)
+    )
+)
+
+(define-public (claim-cancelled-event-refund (token-id uint))
+    (let (
+        (token-owner (unwrap! (nft-get-owner? access-nft token-id) err-not-token-owner))
+        (event-id (unwrap! (map-get? token-event token-id) err-event-not-found))
+        (event-info (unwrap! (map-get? event-data event-id) err-event-not-found))
+        (is-refunded (default-to false (map-get? refunded-tokens token-id)))
+    )
+    (asserts! (is-eq tx-sender token-owner) err-not-token-owner)
+    (asserts! (not is-refunded) err-already-refunded)
+    (asserts! (not (get active event-info)) err-event-not-active)
+    (try! (stx-transfer? (get price event-info) (get creator event-info) tx-sender))
+    (try! (nft-burn? access-nft token-id tx-sender))
+    (map-set refunded-tokens token-id true)
+    (ok true)
+    )
+)
+
+(define-read-only (is-token-refunded (token-id uint))
+    (ok (default-to false (map-get? refunded-tokens token-id)))
 )
