@@ -17,6 +17,10 @@
 (define-constant err-refund-deadline-passed (err u113))
 (define-constant err-already-refunded (err u114))
 (define-constant err-event-already-started (err u115))
+(define-constant err-already-on-waitlist (err u116))
+(define-constant err-not-on-waitlist (err u117))
+(define-constant err-waitlist-full (err u118))
+(define-constant err-event-not-full (err u119))
 
 (define-data-var last-token-id uint u0)
 (define-data-var last-event-id uint u0)
@@ -38,6 +42,8 @@
 (define-map event-attendees {event-id: uint, attendee: principal} bool)
 (define-map token-event uint uint)
 (define-map refunded-tokens uint bool)
+(define-map waitlist-entries {event-id: uint, user: principal} {position: uint, joined-at: uint})
+(define-map event-waitlist-count uint uint)
 
 (define-read-only (get-owner (token-id uint))
     (ok (nft-get-owner? access-nft token-id))
@@ -359,4 +365,100 @@
 
 (define-read-only (is-token-refunded (token-id uint))
     (ok (default-to false (map-get? refunded-tokens token-id)))
+)
+
+(define-public (join-waitlist (event-id uint))
+    (let (
+        (event-info (unwrap! (map-get? event-data event-id) err-event-not-found))
+        (current-waitlist-count (default-to u0 (map-get? event-waitlist-count event-id)))
+        (existing-entry (map-get? waitlist-entries {event-id: event-id, user: tx-sender}))
+    )
+    (asserts! (get active event-info) err-event-not-active)
+    (asserts! (>= (get current-attendees event-info) (get max-attendees event-info)) err-event-not-full)
+    (asserts! (is-none existing-entry) err-already-on-waitlist)
+    (asserts! (not (is-event-attendee event-id tx-sender)) err-already-registered)
+    (asserts! (< current-waitlist-count u100) err-waitlist-full)
+    (map-set waitlist-entries {event-id: event-id, user: tx-sender} {
+        position: (+ current-waitlist-count u1),
+        joined-at: stacks-block-height
+    })
+    (map-set event-waitlist-count event-id (+ current-waitlist-count u1))
+    (ok (+ current-waitlist-count u1))
+    )
+)
+
+(define-public (leave-waitlist (event-id uint))
+    (let (
+        (waitlist-entry (unwrap! (map-get? waitlist-entries {event-id: event-id, user: tx-sender}) err-not-on-waitlist))
+    )
+    (map-delete waitlist-entries {event-id: event-id, user: tx-sender})
+    (ok true)
+    )
+)
+
+(define-public (mint-from-waitlist (event-id uint) (uri (string-ascii 256)))
+    (let (
+        (token-id (+ (var-get last-token-id) u1))
+        (event-info (unwrap! (map-get? event-data event-id) err-event-not-found))
+        (waitlist-entry (unwrap! (map-get? waitlist-entries {event-id: event-id, user: tx-sender}) err-not-on-waitlist))
+    )
+    (asserts! (get active event-info) err-event-not-active)
+    (asserts! (< (get current-attendees event-info) (get max-attendees event-info)) err-event-full)
+    (asserts! (not (is-event-attendee event-id tx-sender)) err-already-registered)
+    (try! (stx-transfer? (get price event-info) tx-sender (get creator event-info)))
+    (try! (nft-mint? access-nft token-id tx-sender))
+    (var-set last-token-id token-id)
+    (map-set token-uri token-id uri)
+    (map-set token-event token-id event-id)
+    (map-set event-attendees {event-id: event-id, attendee: tx-sender} true)
+    (map-delete waitlist-entries {event-id: event-id, user: tx-sender})
+    (map-set event-data event-id (merge event-info {
+        current-attendees: (+ (get current-attendees event-info) u1)
+    }))
+    (ok token-id)
+    )
+)
+
+(define-read-only (get-waitlist-position (event-id uint) (user principal))
+    (match (map-get? waitlist-entries {event-id: event-id, user: user})
+        entry (ok (some (get position entry)))
+        (ok none)
+    )
+)
+
+(define-read-only (get-waitlist-info (event-id uint) (user principal))
+    (ok (map-get? waitlist-entries {event-id: event-id, user: user}))
+)
+
+(define-read-only (get-waitlist-count (event-id uint))
+    (ok (default-to u0 (map-get? event-waitlist-count event-id)))
+)
+
+(define-read-only (is-on-waitlist (event-id uint) (user principal))
+    (is-some (map-get? waitlist-entries {event-id: event-id, user: user}))
+)
+
+(define-read-only (can-mint-from-waitlist (event-id uint) (user principal))
+    (let (
+        (event-info (unwrap! (map-get? event-data event-id) (err false)))
+        (on-waitlist (is-some (map-get? waitlist-entries {event-id: event-id, user: user})))
+    )
+    (ok (and 
+        on-waitlist
+        (get active event-info)
+        (< (get current-attendees event-info) (get max-attendees event-info))
+        (not (is-event-attendee event-id user))
+    ))
+    )
+)
+
+(define-read-only (get-event-availability (event-id uint))
+    (match (map-get? event-data event-id)
+        event-info (ok {
+            spots-available: (- (get max-attendees event-info) (get current-attendees event-info)),
+            is-full: (>= (get current-attendees event-info) (get max-attendees event-info)),
+            waitlist-count: (default-to u0 (map-get? event-waitlist-count event-id))
+        })
+        err-event-not-found
+    )
 )
