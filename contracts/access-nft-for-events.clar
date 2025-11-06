@@ -1,5 +1,76 @@
 (define-non-fungible-token access-nft uint)
 
+(define-data-var sale-active bool false)
+(define-data-var mint-price uint u0)
+(define-data-var treasury (optional principal) none)
+(define-data-var next-id uint u1)
+(define-data-var admin (optional principal) none)
+
+(define-constant ERR_UNAUTHORIZED u100)
+(define-constant ERR_SALE_INACTIVE u101)
+(define-constant ERR_PRICE_ZERO u102)
+(define-constant ERR_ADMIN_UNSET u103)
+(define-constant ERR_ADMIN_LOCKED u104)
+(define-constant ERR_TREASURY_UNSET u105)
+
+(define-public (set-admin (who principal))
+  (if (is-none (var-get admin))
+    (begin (var-set admin (some who)) (ok who))
+    (err ERR_ADMIN_LOCKED)))
+
+(define-public (set-sale-active (active bool))
+  (match (var-get admin)
+    a
+    (if (is-eq tx-sender a)
+      (begin (var-set sale-active active) (ok active))
+      (err ERR_UNAUTHORIZED))
+    (err ERR_ADMIN_UNSET)))
+
+(define-public (set-mint-price (price uint))
+  (match (var-get admin)
+    a
+    (if (is-eq tx-sender a)
+      (begin (var-set mint-price price) (ok price))
+      (err ERR_UNAUTHORIZED))
+    (err ERR_ADMIN_UNSET)))
+
+(define-public (set-treasury (to principal))
+  (match (var-get admin)
+    a
+    (if (is-eq tx-sender a)
+      (begin (var-set treasury (some to)) (ok to))
+      (err ERR_UNAUTHORIZED))
+    (err ERR_ADMIN_UNSET)))
+
+(define-public (mint)
+  (let (
+    (active (var-get sale-active))
+    (price (var-get mint-price))
+    (id (var-get next-id))
+  )
+    (if (not active)
+      (err ERR_SALE_INACTIVE)
+      (if (is-eq price u0)
+        (err ERR_PRICE_ZERO)
+        (match (var-get treasury)
+          to
+          (match (stx-transfer? price tx-sender to)
+            transfer-ok
+            (match (nft-mint? access-nft id tx-sender)
+              mint-ok
+              (begin (var-set next-id (+ id u1)) (ok id))
+              mint-err
+              (err mint-err))
+            transfer-err
+            (err transfer-err))
+          (err ERR_TREASURY_UNSET))))))
+
+(define-read-only (get-sale-active) (var-get sale-active))
+(define-read-only (get-mint-price) (var-get mint-price))
+(define-read-only (get-treasury) (var-get treasury))
+(define-read-only (get-next-id) (var-get next-id))
+(define-read-only (get-admin) (var-get admin))
+
 (define-constant contract-owner tx-sender)
 (define-constant err-owner-only (err u100))
 (define-constant err-not-token-owner (err u101))
