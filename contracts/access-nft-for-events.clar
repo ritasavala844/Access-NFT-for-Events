@@ -533,3 +533,41 @@
         err-event-not-found
     )
 )
+
+(define-constant err-voucher-not-found (err u120))
+(define-constant err-voucher-used (err u121))
+(define-map event-vouchers {event-id: uint, code-hash: (buff 32)} bool)
+
+(define-public (register-voucher (event-id uint) (code-hash (buff 32)))
+    (let (
+        (event-info (unwrap! (map-get? event-data event-id) err-event-not-found))
+    )
+    (asserts! (is-eq tx-sender (get creator event-info)) err-owner-only)
+    (map-set event-vouchers {event-id: event-id, code-hash: code-hash} false)
+    (ok true)
+    )
+)
+
+(define-public (mint-with-voucher (event-id uint) (code (buff 32)) (uri (string-ascii 256)))
+    (let (
+        (event-info (unwrap! (map-get? event-data event-id) err-event-not-found))
+        (hash (sha256 code))
+        (token-id (+ (var-get last-token-id) u1))
+        (voucher-used (unwrap! (map-get? event-vouchers {event-id: event-id, code-hash: hash}) err-voucher-not-found))
+    )
+    (asserts! (get active event-info) err-event-not-active)
+    (asserts! (< (get current-attendees event-info) (get max-attendees event-info)) err-event-full)
+    (asserts! (not (is-event-attendee event-id tx-sender)) err-already-registered)
+    (asserts! (not voucher-used) err-voucher-used)
+    (try! (nft-mint? access-nft token-id tx-sender))
+    (var-set last-token-id token-id)
+    (map-set token-uri token-id uri)
+    (map-set token-event token-id event-id)
+    (map-set event-attendees {event-id: event-id, attendee: tx-sender} true)
+    (map-set event-vouchers {event-id: event-id, code-hash: hash} true)
+    (map-set event-data event-id (merge event-info {
+        current-attendees: (+ (get current-attendees event-info) u1)
+    }))
+    (ok token-id)
+    )
+)
